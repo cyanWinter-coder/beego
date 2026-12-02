@@ -126,6 +126,10 @@ type ControllerInfo struct {
 	initialize     func() ControllerInterface
 	methodParams   []*param.MethodParam
 	sessionOn      bool
+	// chain records the nested namespace prefix chain this registration
+	// belongs to (e.g. ["/api", "/v1", "/shop"]). It is only used to render
+	// conflict diagnostics during atomic namespace registration.
+	chain []string
 }
 
 type ControllerOption func(*ControllerInfo)
@@ -172,6 +176,11 @@ type ControllerRegister struct {
 	filterChains []filterChainConfig
 
 	cfg *Config
+
+	// nsChain is the namespace chain (prefixes) of the Namespace that owns
+	// this register. Routes created through the namespace inherit it for
+	// conflict diagnostics. Empty for standalone registers.
+	nsChain []string
 }
 
 // NewControllerRegister returns a new ControllerRegister.
@@ -524,6 +533,7 @@ func (p *ControllerRegister) createBeegoRouter(ct reflect.Type, pattern string) 
 	route.routerType = routerTypeBeego
 	route.sessionOn = p.cfg.WebConfig.Session.SessionOn
 	route.controllerType = ct
+	route.chain = append([]string(nil), p.nsChain...)
 	return route
 }
 
@@ -534,6 +544,7 @@ func (p *ControllerRegister) createRestfulRouter(f HandleFunc, pattern string) *
 	route.routerType = routerTypeRESTFul
 	route.sessionOn = p.cfg.WebConfig.Session.SessionOn
 	route.runFunction = f
+	route.chain = append([]string(nil), p.nsChain...)
 	return route
 }
 
@@ -544,6 +555,7 @@ func (p *ControllerRegister) createHandlerRouter(h http.Handler, pattern string)
 	route.routerType = routerTypeHandler
 	route.sessionOn = p.cfg.WebConfig.Session.SessionOn
 	route.handler = h
+	route.chain = append([]string(nil), p.nsChain...)
 	return route
 }
 
