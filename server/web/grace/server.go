@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -23,7 +24,8 @@ type Server struct {
 	SignalHooks       map[int]map[os.Signal][]func()
 	sigChan           chan os.Signal
 	isChild           bool
-	state             uint8
+	state             uint32 // accessed via sync/atomic
+	shutdownRequested uint32
 	Network           string
 	terminalChan      chan error
 	shutdownCallbacks []func()
@@ -43,8 +45,14 @@ func (srv *Server) ServeWithListener(ln net.Listener) (err error) {
 }
 
 func (srv *Server) internalServe(ln net.Listener) (err error) {
-	srv.state = StateRunning
-	defer func() { srv.state = StateTerminate }()
+	atomic.StoreUint32(&srv.state, StateRunning)
+	defer atomic.StoreUint32(&srv.state, StateTerminate)
+
+	// A shutdown may have been requested before the serve loop started,
+	// e.g. when rolling back a partially failed startup.
+	if atomic.LoadUint32(&srv.shutdownRequested) == 1 {
+		go srv.shutdown()
+	}
 
 	// When Shutdown is called, Serve, ListenAndServe, and ListenAndServeTLS
 	// immediately return ErrServerClosed. Make sure the program doesn't exit
@@ -59,7 +67,9 @@ func (srv *Server) internalServe(ln net.Listener) (err error) {
 	if shutdownErr := <-srv.terminalChan; shutdownErr != nil {
 		return shutdownErr
 	}
-	return
+	// err still holds ErrServerClosed from a clean shutdown; do not
+	// propagate it as a failure
+	return nil
 }
 
 // ListenAndServe listens on the TCP network address srv.Addr and then calls Serve
@@ -140,6 +150,8 @@ func (srv *Server) ListenTLS(certFile string, keyFile string) (net.Listener, err
 		log.Println(err)
 		return nil, err
 	}
+	// keep the underlying TCP listener so that fork() can pass it to the child
+	srv.ln = ln
 	tlsListener := tls.NewListener(tcpKeepAliveListener{ln.(*net.TCPListener)}, srv.TLSConfig)
 	return tlsListener, nil
 }
@@ -208,6 +220,8 @@ func (srv *Server) ListenMutualTLS(certFile string, keyFile string, trustFile st
 		log.Println(err)
 		return nil, err
 	}
+	// keep the underlying TCP listener so that fork() can pass it to the child
+	srv.ln = ln
 	tlsListener := tls.NewListener(tcpKeepAliveListener{ln.(*net.TCPListener)}, srv.TLSConfig)
 	return tlsListener, nil
 }
@@ -295,15 +309,26 @@ func (srv *Server) signalHooks(ppFlag int, sig os.Signal) {
 	}
 }
 
+// Shutdown gracefully shuts the server down: it closes the listener so that
+// no new connections are accepted and only waits for requests that are still
+// in flight. It is safe to call it multiple times and from any goroutine;
+// a call made before the serve loop starts is remembered and takes effect
+// as soon as the loop is running.
+func (srv *Server) Shutdown() {
+	srv.shutdown()
+}
+
 // shutdown closes the listener so that no new connections are accepted. it also
 // starts a goroutine that will serverTimeout (stop all running requests) the server
 // after DefaultTimeout.
 func (srv *Server) shutdown() {
-	if srv.state != StateRunning {
+	// remember the request even if the serve loop is not running (yet),
+	// so a partially started server cannot slip past the shutdown
+	atomic.StoreUint32(&srv.shutdownRequested, 1)
+	if !atomic.CompareAndSwapUint32(&srv.state, StateRunning, StateShuttingDown) {
 		return
 	}
 
-	srv.state = StateShuttingDown
 	log.Println(syscall.Getpid(), "Waiting for connections to finish...")
 	ctx := context.Background()
 	if DefaultTimeout >= 0 {
@@ -314,6 +339,9 @@ func (srv *Server) shutdown() {
 	for _, shutdownCallback := range srv.shutdownCallbacks {
 		shutdownCallback()
 	}
+	// Server.Shutdown only waits for requests still in flight; idle
+	// connections are closed right away. terminalChan is buffered, so the
+	// result is never lost even if the serve loop has already exited.
 	srv.terminalChan <- srv.Server.Shutdown(ctx)
 }
 
@@ -327,8 +355,26 @@ func (srv *Server) fork() (err error) {
 
 	files := make([]*os.File, len(runningServers))
 	orderArgs := make([]string, len(runningServers))
+	// rollback restores the pre-fork state: the duplicated listener fds are
+	// closed and the current process keeps serving as if nothing happened
+	rollback := func(err error) error {
+		for _, f := range files {
+			if f != nil {
+				f.Close()
+			}
+		}
+		runningServersForked = false
+		return err
+	}
 	for _, srvPtr := range runningServers {
-		f, _ := srvPtr.ln.(*net.TCPListener).File()
+		l, ok := srvPtr.ln.(*net.TCPListener)
+		if !ok {
+			return rollback(fmt.Errorf("listener of %s is not a TCP listener, cannot fork", srvPtr.Server.Addr))
+		}
+		f, ferr := l.File()
+		if ferr != nil {
+			return rollback(fmt.Errorf("dup listener of %s error: %v", srvPtr.Server.Addr, ferr))
+		}
 		files[socketPtrOffsetMap[srvPtr.Server.Addr]] = f
 		orderArgs[socketPtrOffsetMap[srvPtr.Server.Addr]] = srvPtr.Server.Addr
 	}
@@ -353,9 +399,14 @@ func (srv *Server) fork() (err error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = files
-	err = cmd.Start()
-	if err != nil {
-		log.Fatalf("Restart: Failed to launch, error: %v", err)
+	if err = cmd.Start(); err != nil {
+		return rollback(fmt.Errorf("restart: failed to launch, error: %v", err))
+	}
+	// the child owns its copies of the listener fds now
+	for _, f := range files {
+		if f != nil {
+			f.Close()
+		}
 	}
 
 	return

@@ -134,3 +134,62 @@ func TestFilterChainRouter(t *testing.T) {
 	assert.Equal(t, filterAll, w.Header().Get("filter"))
 	assert.NotEqual(t, "yes", w.Header().Get("match"))
 }
+
+// A panic inside a filter chain must be converted into a terminal response
+// instead of escaping to net/http and aborting the connection.
+func TestFilterChainPanicRecovered(t *testing.T) {
+	app := NewHttpSever()
+	app.InsertFilterChain("/*", func(next FilterFunc) FilterFunc {
+		return func(ctx *context.Context) {
+			panic("chain boom")
+		}
+	})
+	app.Get("/panic", func(ctx *context.Context) {
+		_ = ctx.Output.Body([]byte("must not reach"))
+	})
+	app.Handlers.Init()
+
+	r, _ := http.NewRequest("GET", "/panic", nil)
+	w := httptest.NewRecorder()
+
+	assert.NotPanics(t, func() {
+		app.Handlers.ServeHTTP(w, r)
+	})
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+}
+
+// A panic after the response has started must not produce a second terminal
+// state: the status line is already on the wire and cannot be rewritten.
+func TestFilterChainPanicAfterResponseStarted(t *testing.T) {
+	app := NewHttpSever()
+	app.InsertFilterChain("/*", func(next FilterFunc) FilterFunc {
+		return func(ctx *context.Context) {
+			_, _ = ctx.ResponseWriter.Write([]byte("partial"))
+			panic("chain boom")
+		}
+	})
+	app.Get("/panic-after-write", func(ctx *context.Context) {
+		_ = ctx.Output.Body([]byte("must not reach"))
+	})
+	app.Handlers.Init()
+
+	r, _ := http.NewRequest("GET", "/panic-after-write", nil)
+	rec := httptest.NewRecorder()
+	cw := &countingResponseWriter{ResponseWriter: rec}
+
+	assert.NotPanics(t, func() {
+		app.Handlers.ServeHTTP(cw, r)
+	})
+	assert.Equal(t, 0, cw.headerCalls, "no second WriteHeader once the response started")
+	assert.Equal(t, "partial", rec.Body.String())
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	headerCalls int
+}
+
+func (w *countingResponseWriter) WriteHeader(code int) {
+	w.headerCalls++
+	w.ResponseWriter.WriteHeader(code)
+}

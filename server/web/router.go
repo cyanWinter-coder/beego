@@ -998,6 +998,16 @@ func (p *ControllerRegister) ServeHTTP(rw http.ResponseWriter, r *http.Request) 
 	ctx.Reset(rw, r)
 	defer p.GiveBackContext(ctx)
 
+	// Filters inserted via InsertFilterChain run outside serveHttp, so a panic
+	// in the chain would otherwise escape to net/http and abort the connection
+	// without any terminal response. RecoverFunc turns it into the same
+	// terminal state as a panic inside serveHttp; panics raised inside
+	// serveHttp are already recovered by its own deferred RecoverFunc, so
+	// this one is a no-op for them.
+	if p.cfg.RecoverFunc != nil {
+		defer p.cfg.RecoverFunc(ctx, p.cfg)
+	}
+
 	var preFilterParams map[string]string
 	p.chainRoot.filter(ctx, p.getUrlPath(ctx), preFilterParams)
 }

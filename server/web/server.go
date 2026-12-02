@@ -25,6 +25,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
@@ -161,9 +162,33 @@ func (app *HttpServer) Run(addr string, mws ...MiddleWare) {
 			}))
 		}
 
+		// Track every graceful server that gets created so that a partially
+		// failed startup (e.g. HTTPS listens but HTTP does not) can be rolled
+		// back instead of leaving the process half-closed.
+		var (
+			serversMu sync.Mutex
+			servers   []*grace.Server
+		)
+		registerServer := func(s *grace.Server) {
+			serversMu.Lock()
+			servers = append(servers, s)
+			serversMu.Unlock()
+		}
+		rollbackServers := func() {
+			serversMu.Lock()
+			started := make([]*grace.Server, len(servers))
+			copy(started, servers)
+			serversMu.Unlock()
+			for _, s := range started {
+				s.Shutdown()
+			}
+		}
+		listeners := 0
+
 		httpsAddr := app.Cfg.Listen.HTTPSAddr
 		app.Server.Addr = httpsAddr
 		if app.Cfg.Listen.EnableHTTPS || app.Cfg.Listen.EnableMutualHTTPS {
+			listeners++
 			go func() {
 				time.Sleep(1000 * time.Microsecond)
 				if app.Cfg.Listen.HTTPSPort != 0 {
@@ -171,6 +196,7 @@ func (app *HttpServer) Run(addr string, mws ...MiddleWare) {
 					app.Server.Addr = httpsAddr
 				}
 				server := grace.NewServer(httpsAddr, app.Server.Handler, opts...)
+				registerServer(server)
 				server.Server.ReadTimeout = app.Server.ReadTimeout
 				server.Server.WriteTimeout = app.Server.WriteTimeout
 				var ln net.Listener
@@ -179,6 +205,8 @@ func (app *HttpServer) Run(addr string, mws ...MiddleWare) {
 						app.Cfg.Listen.HTTPSKeyFile,
 						app.Cfg.Listen.TrustCaFile); err != nil {
 						logs.Critical("ListenMutualTLS: ", err, fmt.Sprintf("%d", os.Getpid()))
+						rollbackServers()
+						endRunning <- true
 						return
 					}
 				} else {
@@ -193,6 +221,8 @@ func (app *HttpServer) Run(addr string, mws ...MiddleWare) {
 					}
 					if ln, err = server.ListenTLS(app.Cfg.Listen.HTTPSCertFile, app.Cfg.Listen.HTTPSKeyFile); err != nil {
 						logs.Critical("ListenTLS: ", err, fmt.Sprintf("%d", os.Getpid()))
+						rollbackServers()
+						endRunning <- true
 						return
 					}
 				}
@@ -202,36 +232,46 @@ func (app *HttpServer) Run(addr string, mws ...MiddleWare) {
 				if err = server.ServeTLS(ln); err != nil {
 					logs.Critical("ServeTLS: ", err, fmt.Sprintf("%d", os.Getpid()))
 					time.Sleep(100 * time.Microsecond)
+					rollbackServers()
 				}
 				endRunning <- true
 			}()
 		}
 		if app.Cfg.Listen.EnableHTTP {
+			listeners++
 			go func() {
 				server := grace.NewServer(addr, app.Server.Handler, opts...)
+				registerServer(server)
 				server.Server.ReadTimeout = app.Server.ReadTimeout
 				server.Server.WriteTimeout = app.Server.WriteTimeout
 				if app.Cfg.Listen.ListenTCP4 {
 					server.Network = "tcp4"
 				}
 				ln, err := net.Listen(server.Network, server.Addr)
-				logs.Info("graceful http server Running on http://%s", server.Addr)
 				if err != nil {
 					logs.Critical("Listen for HTTP[graceful mode]: ", err)
+					rollbackServers()
 					endRunning <- true
 					return
 				}
+				logs.Info("graceful http server Running on http://%s", server.Addr)
 				for _, callback := range app.LifeCycleCallbacks {
 					callback.AfterStart(app)
 				}
 				if err := server.ServeWithListener(ln); err != nil {
 					logs.Critical("ServeWithListener: ", err, fmt.Sprintf("%d", os.Getpid()))
 					time.Sleep(100 * time.Microsecond)
+					rollbackServers()
 				}
 				endRunning <- true
 			}()
 		}
-		<-endRunning
+		// wait until every listener has drained its in-flight requests,
+		// so a single failed or closed listener cannot stop the process
+		// while the others still serve traffic
+		for i := 0; i < listeners; i++ {
+			<-endRunning
+		}
 		return
 	}
 

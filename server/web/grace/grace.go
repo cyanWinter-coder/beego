@@ -149,7 +149,7 @@ func NewServer(addr string, handler http.Handler, opts ...ServerOption) (srv *Se
 		},
 		state:        StateInit,
 		Network:      "tcp",
-		terminalChan: make(chan error), // no cache channel
+		terminalChan: make(chan error, 1), // buffered so shutdown never blocks on a serve loop that already exited
 	}
 	srv.Server = &http.Server{
 		Addr:           addr,

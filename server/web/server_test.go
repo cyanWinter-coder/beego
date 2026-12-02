@@ -17,10 +17,12 @@ package web
 import (
 	"fmt"
 	"github.com/beego/beego/v2/server/web/context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -305,4 +307,54 @@ func doBizWithFilter(addFilter func(app *HttpServer)) {
 
 	w := httptest.NewRecorder()
 	app.Handlers.ServeHTTP(w, req)
+}
+
+// A listener that fails to start in graceful mode must roll back the
+// listeners that did start, instead of leaving the process half-closed.
+func TestGracefulRunRollsBackOnPartialListenerFailure(t *testing.T) {
+	// app.Run locks the view paths globally via initBeforeHTTPRun;
+	// restore the package state so later tests are unaffected
+	defer func() { beeViewPathTemplateLocked = false }()
+
+	freePort := func() int {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return l.Addr().(*net.TCPAddr).Port
+	}
+
+	cfg := newBConfig()
+	cfg.Listen.Graceful = true
+	cfg.Listen.EnableHTTP = true
+	cfg.Listen.EnableHTTPS = true
+	cfg.Listen.HTTPAddr = "127.0.0.1"
+	cfg.Listen.HTTPSAddr = "127.0.0.1"
+	cfg.Listen.HTTPPort = freePort()
+	cfg.Listen.HTTPSPort = freePort()
+	// the HTTPS listener fails to start: the cert files do not exist
+	cfg.Listen.HTTPSCertFile = "testdata/not-exist-cert.pem"
+	cfg.Listen.HTTPSKeyFile = "testdata/not-exist-key.pem"
+
+	app := NewHttpServerWithCfg(cfg)
+
+	done := make(chan struct{})
+	go func() {
+		app.Run("")
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return after a partial listener failure")
+	}
+
+	// the HTTP listener must have been rolled back
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.Listen.HTTPPort), time.Second)
+	if err == nil {
+		conn.Close()
+		t.Fatal("HTTP listener is still open after the rollback")
+	}
 }

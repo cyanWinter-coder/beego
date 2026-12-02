@@ -508,10 +508,15 @@ func defaultRecoverPanic(ctx *context.Context, cfg *Config) {
 			stack += fmt.Sprintf("%s:%d\n", file, line)
 		}
 
-		if ctx.Output.Status != 0 {
-			ctx.ResponseWriter.WriteHeader(ctx.Output.Status)
-		} else {
-			ctx.ResponseWriter.WriteHeader(500)
+		// the request must end in a single terminal state: once the response
+		// has started, its status line is already on the wire and must not
+		// be written again
+		if !ctx.ResponseWriter.Started {
+			if ctx.Output.Status != 0 {
+				ctx.ResponseWriter.WriteHeader(ctx.Output.Status)
+			} else {
+				ctx.ResponseWriter.WriteHeader(500)
+			}
 		}
 
 		if cfg.RunMode == DEV && cfg.EnableErrorsRender {
