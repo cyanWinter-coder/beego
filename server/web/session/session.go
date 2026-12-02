@@ -180,7 +180,14 @@ func (manager *Manager) getSid(r *http.Request) (string, error) {
 	}
 
 	// HTTP Request contains cookie for sessionid info.
-	return url.QueryUnescape(cookie.Value)
+	sid, err := url.QueryUnescape(cookie.Value)
+	if err != nil {
+		// A malformed session cookie must not fail the request.
+		// Ignore it, so that a fresh empty session is generated.
+		SLogger.Printf("session: ignoring malformed session cookie: %v\n", err)
+		return "", nil
+	}
+	return sid, nil
 }
 
 // SessionStart generate or read the session id from http request.

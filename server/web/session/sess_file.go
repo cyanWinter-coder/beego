@@ -97,27 +97,73 @@ func (fs *FileSessionStore) releaseSession(_ context.Context, _ http.ResponseWri
 		SLogger.Println(err)
 		return
 	}
-	_, err = os.Stat(filepath.Join(filepder.savePath, string(fs.sid[0]), string(fs.sid[1]), fs.sid))
-	var f *os.File
-	if err == nil {
-		f, err = utils.OpenFileSecure(filepath.Join(filepder.savePath, string(fs.sid[0]), string(fs.sid[1]), fs.sid), os.O_RDWR, 0o600)
-		if err != nil {
+	sessionPath := filepath.Join(filepder.savePath, string(fs.sid[0]), string(fs.sid[1]))
+	sidPath := filepath.Join(sessionPath, fs.sid)
+
+	_, err = os.Stat(sidPath)
+	switch {
+	case err == nil:
+		// the session file exists, its content is replaced below
+	case os.IsNotExist(err) && createIfNotExist:
+		if err = os.MkdirAll(sessionPath, 0o755); err != nil {
 			SLogger.Println(err)
 			return
 		}
-	} else if os.IsNotExist(err) && createIfNotExist {
-		f, err = utils.OpenFileSecure(filepath.Join(filepder.savePath, string(fs.sid[0]), string(fs.sid[1]), fs.sid), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-		if err != nil {
-			SLogger.Println(err)
-			return
-		}
-	} else {
+	default:
+		// the session is not present and should not be created
 		return
 	}
-	f.Truncate(0)
-	f.Seek(0, 0)
-	f.Write(b)
-	f.Close()
+
+	// Persist through a temporary file and atomically rename it onto the
+	// session file, so the current content is only replaced after the new
+	// content has been fully written. A failed write never leaves a
+	// half-updated session behind.
+	if err = writeFileAtomic(sidPath, b); err != nil {
+		SLogger.Println(err)
+	}
+}
+
+// writeFileAtomic writes data to path by first persisting it to a temporary
+// file in the same directory and then renaming it over path. The existing
+// file is only replaced once the new content has been completely written.
+func writeFileAtomic(path string, data []byte) error {
+	tmpPath := path + ".tmp"
+	f, err := utils.OpenFileSecure(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err = f.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err = os.Rename(tmpPath, path); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// sanitizeFileError strips file system paths from an error before it is
+// returned to callers, so a failure never leaks the session save path.
+// The detailed error is still logged server-side by the caller.
+func sanitizeFileError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return fmt.Errorf("session: %s: %s: %w", op, pathErr.Op, pathErr.Err)
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return fmt.Errorf("session: %s: %s: %w", op, linkErr.Op, linkErr.Err)
+	}
+	return fmt.Errorf("session: %s: %w", op, err)
 }
 
 // FileProvider File session provider
@@ -161,15 +207,18 @@ func (fp *FileProvider) SessionRead(ctx context.Context, sid string) (Store, err
 	case err == nil:
 		f, err = os.OpenFile(sidPath, os.O_RDWR, 0o777)
 		if err != nil {
-			return nil, err
+			SLogger.Println(err)
+			return nil, sanitizeFileError("read session", err)
 		}
 	case os.IsNotExist(err):
 		f, err = utils.OpenFileSecure(sidPath, os.O_RDWR|os.O_CREATE, 0600)
 		if err != nil {
-			return nil, err
+			SLogger.Println(err)
+			return nil, sanitizeFileError("create session", err)
 		}
 	default:
-		return nil, err
+		SLogger.Println(err)
+		return nil, sanitizeFileError("read session", err)
 	}
 
 	defer f.Close()
@@ -178,14 +227,19 @@ func (fp *FileProvider) SessionRead(ctx context.Context, sid string) (Store, err
 	var kv map[interface{}]interface{}
 	b, err := io.ReadAll(f)
 	if err != nil {
-		return nil, err
+		SLogger.Println(err)
+		return nil, sanitizeFileError("read session", err)
 	}
 	if len(b) == 0 {
 		kv = make(map[interface{}]interface{})
 	} else {
 		kv, err = DecodeGob(b)
 		if err != nil {
-			return nil, err
+			// The stored content is corrupted or was written by an
+			// incompatible version: fall back to an empty session
+			// instead of failing every request of this visitor.
+			SLogger.Println(err)
+			kv = make(map[interface{}]interface{})
 		}
 	}
 
@@ -210,6 +264,9 @@ func (fp *FileProvider) SessionExist(ctx context.Context, sid string) (bool, err
 
 // SessionDestroy Remove all files in this save path
 func (fp *FileProvider) SessionDestroy(ctx context.Context, sid string) error {
+	if len(sid) < 2 {
+		return errors.New("min length of session id is 2")
+	}
 	filepder.lock.Lock()
 	defer filepder.lock.Unlock()
 	os.Remove(filepath.Join(fp.savePath, string(sid[0]), string(sid[1]), sid))
@@ -240,6 +297,13 @@ func (fp *FileProvider) SessionAll(context.Context) int {
 // SessionRegenerate Generate new sid for file session.
 // it deletes old file and create new file named from new sid.
 func (fp *FileProvider) SessionRegenerate(ctx context.Context, oldsid, sid string) (Store, error) {
+	invalidChars := "./"
+	if strings.ContainsAny(oldsid, invalidChars) || strings.ContainsAny(sid, invalidChars) {
+		return nil, errors.New("the sid shouldn't have following characters: " + invalidChars)
+	}
+	if len(oldsid) < 2 || len(sid) < 2 {
+		return nil, errors.New("length of the sid is less than 2")
+	}
 	filepder.lock.Lock()
 	defer filepder.lock.Unlock()
 
@@ -251,7 +315,7 @@ func (fp *FileProvider) SessionRegenerate(ctx context.Context, oldsid, sid strin
 	// new sid file is exist
 	_, err := os.Stat(newSidFile)
 	if err == nil {
-		return nil, fmt.Errorf("newsid %s exist", newSidFile)
+		return nil, errors.New("session: the new sid already exists")
 	}
 
 	err = os.MkdirAll(newPath, 0o755)
@@ -261,14 +325,16 @@ func (fp *FileProvider) SessionRegenerate(ctx context.Context, oldsid, sid strin
 
 	// if old sid file exist
 	// 1.read and parse file content
-	// 2.write content to new sid file
-	// 3.remove old sid file, change new sid file atime and ctime
+	// 2.atomically write content to new sid file
+	// 3.only after the new file is persisted, remove old sid file,
+	//   change new sid file atime and ctime
 	// 4.return FileSessionStore
 	_, err = os.Stat(oldSidFile)
 	if err == nil {
 		b, err := os.ReadFile(oldSidFile)
 		if err != nil {
-			return nil, err
+			SLogger.Println(err)
+			return nil, sanitizeFileError("read old session", err)
 		}
 
 		var kv map[interface{}]interface{}
@@ -277,11 +343,20 @@ func (fp *FileProvider) SessionRegenerate(ctx context.Context, oldsid, sid strin
 		} else {
 			kv, err = DecodeGob(b)
 			if err != nil {
-				return nil, err
+				// The old content is corrupted or was written by an
+				// incompatible version: regenerate as an empty session.
+				SLogger.Println(err)
+				kv = make(map[interface{}]interface{})
+				b = nil
 			}
 		}
 
-		os.WriteFile(newSidFile, b, 0o777)
+		// the old session file is only removed after the new one has
+		// been fully persisted, so a failed write cannot lose the session
+		if err = writeFileAtomic(newSidFile, b); err != nil {
+			SLogger.Println(err)
+			return nil, sanitizeFileError("write new session", err)
+		}
 		os.Remove(oldSidFile)
 		os.Chtimes(newSidFile, time.Now(), time.Now())
 		ss := &FileSessionStore{sid: sid, values: kv}
@@ -291,7 +366,8 @@ func (fp *FileProvider) SessionRegenerate(ctx context.Context, oldsid, sid strin
 	// if old sid file not exist, just create new sid file and return
 	newf, err := utils.OpenFileSecure(newSidFile, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
-		return nil, err
+		SLogger.Println(err)
+		return nil, sanitizeFileError("create session", err)
 	}
 	newf.Close()
 	ss := &FileSessionStore{sid: sid, values: make(map[interface{}]interface{})}
