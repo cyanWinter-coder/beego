@@ -15,12 +15,14 @@
 package web
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -40,8 +42,11 @@ var (
 	beeTemplateExt = []string{"tpl", "html", "gohtml"}
 	// beeTemplatePreprocessors stores associations of extension -> preprocessor handler
 	beeTemplateEngines = map[string]templatePreProcessor{}
-	beeTemplateFS      = defaultFSFunc
+	// beeTemplateFS is the file system used to load templates
+	beeTemplateFS = defaultFSFunc
 )
+
+var errTemplateOutsideRoot = errors.New("template path escapes the view root")
 
 // ExecuteTemplate applies the template with name  to the specified data object,
 // writing the output to wr.
@@ -53,6 +58,9 @@ func ExecuteTemplate(wr io.Writer, name string, data interface{}) error {
 // ExecuteViewPathTemplate applies the template with name and from specific viewPath to the specified data object,
 // writing the output to wr.
 // A template will be executed safely in parallel.
+// The template is rendered into memory first: if it fails part way through, the
+// error is returned and nothing is written to wr, so a broken template can never
+// leave a partially rendered page on the wire.
 func ExecuteViewPathTemplate(wr io.Writer, name string, viewPath string, data interface{}) error {
 	if BConfig.RunMode == DEV {
 		templatesLock.RLock()
@@ -60,15 +68,18 @@ func ExecuteViewPathTemplate(wr io.Writer, name string, viewPath string, data in
 	}
 	if beeTemplates, ok := beeViewPathTemplates[viewPath]; ok {
 		if t, ok := beeTemplates[name]; ok {
+			var buf bytes.Buffer
 			var err error
 			if t.Lookup(name) != nil {
-				err = t.ExecuteTemplate(wr, name, data)
+				err = t.ExecuteTemplate(&buf, name, data)
 			} else {
-				err = t.Execute(wr, data)
+				err = t.Execute(&buf, data)
 			}
 			if err != nil {
 				logs.Trace("template Execute err:", err)
+				return err
 			}
+			_, err = wr.Write(buf.Bytes())
 			return err
 		}
 		panic("can't find templatefile in the path:" + viewPath + "/" + name)
@@ -233,20 +244,41 @@ func BuildTemplate(dir string, files ...string) error {
 	return nil
 }
 
-func getTplDeep(root string, fs http.FileSystem, file string, parent string, t *template.Template) (*template.Template, [][]string, error) {
-	var fileAbsPath string
-	var rParent string
-	var err error
+// templateIncludePath resolves a template include like "../public/menu.tpl"
+// relative to the including file and returns the path relative to root, plus the
+// matching file system path. A ".." may move up within the view root but may
+// never step outside of it, so a template can not read arbitrary files.
+func templateIncludePath(root, parent, file string) (rel string, fsPath string, err error) {
+	var include string
 	if strings.HasPrefix(file, "../") {
-		rParent = filepath.Join(filepath.Dir(parent), file)
-		fileAbsPath = filepath.Join(root, filepath.Dir(parent), file)
+		include = path.Join(path.Dir(filepath.ToSlash(parent)), filepath.ToSlash(file))
 	} else {
-		rParent = file
-		fileAbsPath = filepath.Join(root, file)
+		include = filepath.ToSlash(file)
+	}
+	// Clean while still relative, so ".." segments that climb above the view root
+	// are still visible after cleaning instead of being hidden by an absolute clean.
+	cleaned := path.Clean(include)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", "", errTemplateOutsideRoot
+	}
+	rel = strings.TrimPrefix(strings.TrimPrefix(cleaned, "./"), "/")
+	fsPath = filepath.Join(root, filepath.FromSlash(rel))
+	// Belt and braces: the joined path must still be inside root, which also
+	// catches absolute or volume-qualified names on platforms that support them.
+	if !pathWithinRoot(filepath.Clean(root), filepath.Clean(fsPath)) {
+		return "", "", errTemplateOutsideRoot
+	}
+	return rel, fsPath, nil
+}
+
+func getTplDeep(root string, fs http.FileSystem, file string, parent string, t *template.Template) (*template.Template, [][]string, error) {
+	rParent, fileAbsPath, err := templateIncludePath(root, parent, file)
+	if err != nil {
+		return nil, [][]string{}, err
 	}
 	f, err := fs.Open(fileAbsPath)
 	if err != nil {
-		panic("can't find template file:" + file)
+		return nil, [][]string{}, fmt.Errorf("can't find template file %q: %w", file, err)
 	}
 	defer f.Close()
 	data, err := io.ReadAll(f)
@@ -316,10 +348,13 @@ func _getTemplate(t0 *template.Template, root string, fs http.FileSystem, subMod
 			// second check define
 			for _, otherFile := range others {
 				var data []byte
-				fileAbsPath := filepath.Join(root, otherFile)
+				_, fileAbsPath, pathErr := templateIncludePath(root, "", otherFile)
+				if pathErr != nil {
+					logs.Trace("template file is outside the view root:", pathErr)
+					continue
+				}
 				f, err := fs.Open(fileAbsPath)
 				if err != nil {
-					f.Close()
 					logs.Trace("template file parse error, not success open file:", err)
 					continue
 				}
