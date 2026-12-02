@@ -1066,7 +1066,10 @@ func (p *ControllerRegister) serveHttp(ctx *beecontext.Context) {
 				exception("413", ctx)
 				goto Admin
 			}
-			ctx.Input.CopyBody(p.cfg.MaxMemory)
+			if _, err = ctx.Input.CopyBody(p.cfg.MaxMemory); err != nil {
+				p.handleRequestBodyError(ctx, err)
+				goto Admin
+			}
 		} else {
 			ctx.Input.Context.Request.Body = http.MaxBytesReader(ctx.Input.Context.ResponseWriter,
 				body,
@@ -1075,12 +1078,7 @@ func (p *ControllerRegister) serveHttp(ctx *beecontext.Context) {
 
 		err = ctx.Input.ParseFormOrMultiForm(p.cfg.MaxMemory)
 		if err != nil {
-			logs.Error(err)
-			if strings.Contains(err.Error(), `http: request body too large`) {
-				exception("413", ctx)
-			} else {
-				exception("500", ctx)
-			}
+			p.handleRequestBodyError(ctx, err)
 			goto Admin
 		}
 	}
@@ -1243,7 +1241,11 @@ func (p *ControllerRegister) serveHttp(ctx *beecontext.Context) {
 			if !ctx.ResponseWriter.Started && ctx.Output.Status == 0 {
 				if p.cfg.WebConfig.AutoRender {
 					if err := execController.Render(); err != nil {
-						logs.Error(err)
+						if beecontext.IsClientDisconnectErr(err) {
+							logs.Warn("client disconnected while rendering response: ", err)
+						} else {
+							logs.Error(err)
+						}
 					}
 				}
 			}
@@ -1264,6 +1266,16 @@ func (p *ControllerRegister) serveHttp(ctx *beecontext.Context) {
 
 Admin:
 	// admin module record QPS
+
+	// the response only keeps its first write error, so a failed write cannot be
+	// followed by another terminal write; log it distinctly from server-side faults.
+	if writeErr := ctx.ResponseWriter.Err; writeErr != nil {
+		if beecontext.IsClientDisconnectErr(writeErr) {
+			logs.Warn("client disconnected while writing response: ", writeErr)
+		} else {
+			logs.Error("failed to write response: ", writeErr)
+		}
+	}
 
 	statusCode := ctx.ResponseWriter.Status
 	if statusCode == 0 {
@@ -1316,6 +1328,36 @@ func (p *ControllerRegister) getUrlPath(ctx *beecontext.Context) string {
 		urlPath = strings.ToLower(urlPath)
 	}
 	return urlPath
+}
+
+// isMaxBytesError reports whether err is the "request body too large" error raised by
+// http.MaxBytesReader. The typed error is checked first and the message string is kept
+// as a fallback for wrapped reader implementations.
+func isMaxBytesError(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), `http: request body too large`)
+}
+
+// handleRequestBodyError turns a request body read/parse failure into the single
+// terminal response for this request. An oversized body yields 413, a client that
+// hung up is only warned about (400) while every other failure is a server error (500).
+func (p *ControllerRegister) handleRequestBodyError(ctx *beecontext.Context, err error) {
+	switch {
+	case isMaxBytesError(err):
+		logs.Error(err)
+		exception("413", ctx)
+	case beecontext.IsClientDisconnectErr(err):
+		// the peer went away before the request was fully read; writing a response
+		// is usually pointless, but keep the status recorded for the access log.
+		logs.Warn("client disconnected while reading request body: ", err)
+		exception("400", ctx)
+	default:
+		logs.Error(err)
+		exception("500", ctx)
+	}
 }
 
 func (p *ControllerRegister) handleParamResponse(context *beecontext.Context, execController ControllerInterface, results []reflect.Value) {

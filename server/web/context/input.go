@@ -364,28 +364,45 @@ func (input *BeegoInput) Session(key interface{}) interface{} {
 }
 
 // CopyBody returns the raw request body data as bytes.
-func (input *BeegoInput) CopyBody(MaxMemory int64) []byte {
+// Reading is bounded by MaxMemory: a body larger than the limit makes the replaced
+// request body fail with http.MaxBytesError on the next read. A truncated stream,
+// a broken connection or an invalid gzip payload is returned as an error instead of
+// being silently treated as a complete, shorter body. On failure the original body
+// is closed and the caller must stop processing the request.
+func (input *BeegoInput) CopyBody(MaxMemory int64) ([]byte, error) {
 	if input.Context.Request.Body == nil {
-		return []byte{}
+		return []byte{}, nil
 	}
 
-	var requestbody []byte
-	safe := &io.LimitedReader{R: input.Context.Request.Body, N: MaxMemory}
+	originalBody := input.Context.Request.Body
+	safe := &io.LimitedReader{R: originalBody, N: MaxMemory}
+	var (
+		requestbody []byte
+		err         error
+	)
 	if input.Header("Content-Encoding") == "gzip" {
-		reader, err := gzip.NewReader(safe)
+		var reader *gzip.Reader
+		reader, err = gzip.NewReader(safe)
 		if err != nil {
-			return nil
+			originalBody.Close()
+			return nil, err
 		}
-		requestbody, _ = io.ReadAll(reader)
+		requestbody, err = io.ReadAll(reader)
 	} else {
-		requestbody, _ = io.ReadAll(safe)
+		requestbody, err = io.ReadAll(safe)
+	}
+	if err != nil {
+		originalBody.Close()
+		return nil, err
 	}
 
-	input.Context.Request.Body.Close()
+	if err = originalBody.Close(); err != nil {
+		return nil, err
+	}
 	bf := bytes.NewBuffer(requestbody)
 	input.Context.Request.Body = http.MaxBytesReader(input.Context.ResponseWriter, io.NopCloser(bf), MaxMemory)
 	input.RequestBody = requestbody
-	return requestbody
+	return requestbody, nil
 }
 
 // Data returns the implicit data in the input

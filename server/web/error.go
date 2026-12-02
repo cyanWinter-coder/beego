@@ -208,6 +208,17 @@ type errorInfo struct {
 // there is 10 kinds default error(40x and 50x)
 var ErrorMaps = make(map[string]*errorInfo, 10)
 
+// show 400 bad request.
+func badRequest(rw http.ResponseWriter, r *http.Request) {
+	responseError(rw, r,
+		400,
+		"<br>The request could not be understood by the server due to malformed syntax."+
+			"<br><br><ul>"+
+			"<br>Please check the request body and try again."+
+			"</ul>",
+	)
+}
+
 // show 401 unauthorized error.
 func unauthorized(rw http.ResponseWriter, r *http.Request) {
 	responseError(rw, r,

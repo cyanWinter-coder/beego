@@ -22,6 +22,7 @@ package context
 
 import (
 	"bufio"
+	stdcontext "context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -29,6 +30,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -136,6 +138,9 @@ func (ctx *Context) ProtoResp(data proto.Message) error {
 
 // BindYAML only read data from http request body
 func (ctx *Context) BindYAML(obj interface{}) error {
+	if err := ctx.checkRequestBodyComplete(); err != nil {
+		return err
+	}
 	return yaml.Unmarshal(ctx.Input.RequestBody, obj)
 }
 
@@ -150,17 +155,40 @@ func (ctx *Context) BindForm(obj interface{}) error {
 
 // BindJSON only read data from http request body
 func (ctx *Context) BindJSON(obj interface{}) error {
+	if err := ctx.checkRequestBodyComplete(); err != nil {
+		return err
+	}
 	return json.Unmarshal(ctx.Input.RequestBody, obj)
 }
 
 // BindProtobuf only read data from http request body
 func (ctx *Context) BindProtobuf(obj proto.Message) error {
+	if err := ctx.checkRequestBodyComplete(); err != nil {
+		return err
+	}
 	return proto.Unmarshal(ctx.Input.RequestBody, obj)
 }
 
 // BindXML only read data from http request body
 func (ctx *Context) BindXML(obj interface{}) error {
+	if err := ctx.checkRequestBodyComplete(); err != nil {
+		return err
+	}
 	return xml.Unmarshal(ctx.Input.RequestBody, obj)
+}
+
+// checkRequestBodyComplete makes sure a copied request body was read to its end.
+// A truncated stream (the client dropped the connection or sent fewer bytes than
+// Content-Length) must not be silently parsed as a valid, shorter payload. It only
+// inspects the replaced, in-memory body and returns nil when there is nothing to check.
+func (ctx *Context) checkRequestBodyComplete() error {
+	if ctx.Request == nil || ctx.Request.Body == nil || len(ctx.Input.RequestBody) == 0 {
+		return nil
+	}
+	if _, err := io.Copy(io.Discard, ctx.Request.Body); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ParseForm will parse form values to struct via tag.
@@ -331,31 +359,47 @@ func (ctx *Context) Session() (store session.Store, err error) {
 
 // Response is a wrapper for the http.ResponseWriter
 // Started:  if true, response was already written to so the other handler will not be executed
+// Err holds the first error returned by the underlying ResponseWriter; once it is
+// non-nil the response is in a terminal state and every subsequent write is a no-op.
 type Response struct {
 	http.ResponseWriter
 	Started bool
 	Status  int
 	Elapsed time.Duration
+	Err     error
 }
 
 func (r *Response) reset(rw http.ResponseWriter) {
 	r.ResponseWriter = rw
 	r.Status = 0
 	r.Started = false
+	r.Err = nil
 }
 
 // Write writes the data to the connection as part of a HTTP reply,
 // and sets `Started` to true.
 // Started:  if true, the response was already sent
+// The response allows a single terminal state: if an earlier write already failed
+// (for example the client went away mid-response), later writes are swallowed instead
+// of triggering a second, meaningless write on a broken connection.
 func (r *Response) Write(p []byte) (int, error) {
+	if r.Err != nil {
+		return 0, r.Err
+	}
 	r.Started = true
-	return r.ResponseWriter.Write(p)
+	n, err := r.ResponseWriter.Write(p)
+	if err != nil {
+		r.Err = err
+	}
+	return n, err
 }
 
 // WriteHeader sends a HTTP response header with status code,
 // and sets `Started` to true.
+// Once the header (or an error response) has been sent, further calls are ignored so
+// that error handlers cannot produce a second terminal write for the same request.
 func (r *Response) WriteHeader(code int) {
-	if r.Status > 0 {
+	if r.Status > 0 || r.Err != nil {
 		// prevent multiple response.WriteHeader calls
 		return
 	}
@@ -394,4 +438,28 @@ func (r *Response) Pusher() (pusher http.Pusher) {
 		return pusher
 	}
 	return nil
+}
+
+// IsClientDisconnectErr reports whether err means the client gave up before the
+// server finished reading the request or writing the response: the request context
+// was canceled, the connection was reset/closed by the peer, or the body stream
+// ended on EOF. Callers should log these at a lower level than server-side failures
+// and must not attempt another response write afterwards.
+func IsClientDisconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, stdcontext.Canceled) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		// a timeout can be caused by either side, but a non-timeout network error
+		// (broken pipe, connection reset) always means the peer is gone.
+		return !netErr.Timeout()
+	}
+	return false
 }

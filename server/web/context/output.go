@@ -62,7 +62,14 @@ func (output *BeegoOutput) Header(key, val string) {
 // Body sets the response body content.
 // if EnableGzip, content is compressed.
 // Sends out response body directly.
+// A response has a single terminal state: if a previous write already failed (for
+// example the client disconnected), the error is returned and nothing else is
+// written to the connection.
 func (output *BeegoOutput) Body(content []byte) error {
+	rw := output.Context.ResponseWriter
+	if rw.Err != nil {
+		return rw.Err
+	}
 	var encoding string
 	buf := &bytes.Buffer{}
 	if output.EnableGzip {
@@ -77,13 +84,18 @@ func (output *BeegoOutput) Body(content []byte) error {
 	// Write status code if it has been set manually
 	// Set it to 0 afterwards to prevent "multiple response.WriteHeader calls"
 	if output.Status != 0 {
-		output.Context.ResponseWriter.WriteHeader(output.Status)
+		rw.WriteHeader(output.Status)
 		output.Status = 0
 	} else {
-		output.Context.ResponseWriter.Started = true
+		rw.Started = true
 	}
-	io.Copy(output.Context.ResponseWriter, buf)
-	return nil
+	if rw.Err != nil {
+		return rw.Err
+	}
+	if _, err := io.Copy(rw, buf); err != nil {
+		return err
+	}
+	return rw.Err
 }
 
 // Cookie sets a cookie value via given key.
@@ -168,6 +180,18 @@ func (output *BeegoOutput) Cookie(name string, value string, others ...interface
 
 var cookieNameSanitizer = strings.NewReplacer("\n", "-", "\r", "-")
 
+// internalError writes a 500 response through the wrapped ResponseWriter so that the
+// single-terminal-state guard still applies: nothing is written once an earlier write
+// already failed or the response has started.
+func (output *BeegoOutput) internalError(err error) {
+	rw := output.Context.ResponseWriter
+	if rw.Err != nil || rw.Started {
+		return
+	}
+	rw.WriteHeader(http.StatusInternalServerError)
+	_, _ = rw.Write([]byte(err.Error()))
+}
+
 func sanitizeName(n string) string {
 	return cookieNameSanitizer.Replace(n)
 }
@@ -203,7 +227,7 @@ func (output *BeegoOutput) JSON(data interface{}, hasIndent bool, encoding bool)
 		content, err = json.Marshal(data)
 	}
 	if err != nil {
-		http.Error(output.Context.ResponseWriter, err.Error(), http.StatusInternalServerError)
+		output.internalError(err)
 		return err
 	}
 	if encoding {
@@ -219,7 +243,7 @@ func (output *BeegoOutput) YAML(data interface{}) error {
 	var err error
 	content, err = yaml.Marshal(data)
 	if err != nil {
-		http.Error(output.Context.ResponseWriter, err.Error(), http.StatusInternalServerError)
+		output.internalError(err)
 		return err
 	}
 	return output.Body(content)
@@ -232,7 +256,7 @@ func (output *BeegoOutput) Proto(data proto.Message) error {
 	var err error
 	content, err = proto.Marshal(data)
 	if err != nil {
-		http.Error(output.Context.ResponseWriter, err.Error(), http.StatusInternalServerError)
+		output.internalError(err)
 		return err
 	}
 	return output.Body(content)
@@ -249,7 +273,7 @@ func (output *BeegoOutput) JSONP(data interface{}, hasIndent bool) error {
 		content, err = json.Marshal(data)
 	}
 	if err != nil {
-		http.Error(output.Context.ResponseWriter, err.Error(), http.StatusInternalServerError)
+		output.internalError(err)
 		return err
 	}
 	callback := output.Context.Input.Query("callback")
@@ -275,7 +299,7 @@ func (output *BeegoOutput) XML(data interface{}, hasIndent bool) error {
 		content, err = xml.Marshal(data)
 	}
 	if err != nil {
-		http.Error(output.Context.ResponseWriter, err.Error(), http.StatusInternalServerError)
+		output.internalError(err)
 		return err
 	}
 	return output.Body(content)

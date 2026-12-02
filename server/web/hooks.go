@@ -22,6 +22,7 @@ func registerMime() error {
 // register default error http handlers, 404,401,403,500 and 503.
 func registerDefaultErrorHandler() error {
 	m := map[string]func(http.ResponseWriter, *http.Request){
+		"400": badRequest,
 		"401": unauthorized,
 		"402": paymentRequired,
 		"403": forbidden,
